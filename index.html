@@ -178,7 +178,6 @@
         <select id="encodeMode" class="w-full bg-[#0f172a] border border-slate-700 focus:border-[#3b82f6] focus:ring-1 focus:ring-[#3b82f6] rounded-xl px-3.5 py-2.5 text-sm text-white outline-none transition cursor-pointer">
           <option value="copy">FFmpeg.wasm - Cepat (-c copy, kualitas asli + auto fallback)</option>
           <option value="accurate">FFmpeg.wasm - Presisi Tinggi (Re-encode H.264/AAC)</option>
-          <option value="native">Browser Native - Tanpa Unduh WASM (Canvas + MediaRecorder)</option>
         </select>
         <p class="text-[11px] text-slate-400">FFmpeg.wasm berjalan lokal di perangkat. Worker dimuat otomatis dari CDN; tidak perlu upload file worker terpisah.</p>
       </div>
@@ -681,6 +680,29 @@
       throw lastError || new Error(`Gagal memuat ${label} dari CDN.`);
     }
 
+    // ffmpeg.js 0.12.6 (UMD) mengabaikan classWorkerURL dan memuat 814.ffmpeg.js
+    // langsung dari CDN (beda origin, sehingga load() menggantung). load() membuat
+    // Worker secara sinkron, jadi Worker diarahkan ke Blob hanya selama panggilan itu.
+    function loadWithBlobWorker(instance, workerURL, config) {
+      const NativeWorker = window.Worker;
+      let worker;
+      let pending;
+      window.Worker = function (_ignored, options) {
+        worker = new NativeWorker(workerURL, options);
+        return worker;
+      };
+      try {
+        pending = instance.load(config);
+      } finally {
+        window.Worker = NativeWorker;
+      }
+      return Promise.race([
+        pending,
+        new Promise((_, reject) => worker?.addEventListener('error', (event) =>
+          reject(new Error(`Worker FFmpeg gagal dijalankan: ${event.message || 'tidak diketahui'}`))))
+      ]);
+    }
+
     async function ensureFFmpegLoaded() {
       if (isEngineLoaded && ffmpegInstance) return ffmpegInstance;
       if (!window.FFmpegWASM?.FFmpeg) {
@@ -761,11 +783,11 @@
         let loadTimer;
         try {
           await Promise.race([
-            instance.load({ classWorkerURL, coreURL, wasmURL }),
+            loadWithBlobWorker(instance, classWorkerURL, { coreURL, wasmURL }),
             new Promise((_, reject) => {
               loadTimer = setTimeout(
                 () => reject(new Error(
-                  'FFmpeg load timeout setelah 45 detik. Periksa apakah 814.ffmpeg.js dapat dijalankan sebagai Web Worker di Safari.'
+                  'FFmpeg load timeout setelah 45 detik. Periksa apakah koneksi stabil, lalu muat ulang halaman.'
                 )),
                 45000
               );
@@ -838,6 +860,40 @@
     }
     cancelBtn.addEventListener('click', cancelProcessing);
 
+    // Mode cepat: tanpa encoding ulang; titik potong mengikuti keyframe.
+    async function copySegments(ff, segments) {
+      for (let index = 0; index < segments.length; index++) {
+        if (isCancelled) throw new Error('Proses dibatalkan.');
+        const segment = segments[index];
+        const start = String(microsToSeconds(segment.startUs));
+        const duration = String(microsToSeconds(segment.endUs - segment.startUs));
+        const expected = (segment.endUs - segment.startUs) / 1000000;
+        const name = `clip_${String(index + 1).padStart(3, '0')}.mp4`;
+        activeOutputNames.push(name);
+        ff.__currentClipIndex = index;
+        const common = ['-hide_banner', '-loglevel', 'warning', '-y', '-ss', start,
+          '-i', activeInputName, '-t', duration, '-map', '0:v:0', '-map', '0:a:0?', '-sn', '-dn'];
+        const run = async (codec) => {
+          const code = await ff.exec([...common, ...codec, '-movflags', '+faststart', name]);
+          if (code !== 0) throw new Error(`FFmpeg exit code ${code}`);
+          const blob = new Blob([await ff.readFile(name)], { type: 'video/mp4' });
+          return { blob, actual: await validateOutputBlob(blob, expected) };
+        };
+        let result;
+        try {
+          result = await run(['-c', 'copy', '-avoid_negative_ts', 'make_zero']);
+        } catch (error) {
+          if (isCancelled) throw error;
+          appendLog(`Klip ${index + 1}: mode cepat gagal, beralih ke encoding ulang.`);
+          result = await run(['-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '23',
+            '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k']);
+        }
+        await ff.deleteFile(name);
+        addClipResultCard(index, result.blob, name, segment.startUs, segment.endUs, result.actual);
+        setProgress(((index + 1) / segments.length) * 100, `Klip ${index + 1}/${segments.length} selesai…`);
+      }
+    }
+
     async function processSegments() {
       if (!selectedFile || isProcessing) return;
       hideNotification();
@@ -890,7 +946,9 @@
 
         ff.__totalClips = segments.length;
 
-        if (splitMode === 'interval') {
+        if (document.getElementById('encodeMode').value === 'copy') {
+          await copySegments(ff, segments);
+        } else if (splitMode === 'interval') {
           // One-pass segmentation: decode/encode the source once, force keyframes
           // at requested interval boundaries, then let the segment muxer split.
           const intervalSeconds = microsToSeconds(segments[0].endUs - segments[0].startUs);
@@ -1049,7 +1107,7 @@
       encodeModeSelect.value = 'accurate';
       encodeModeSelect.disabled = true;
     }
-    appendLog('V2 siap. Mode pemotongan menggunakan FFmpeg.wasm re-encode; Worker same-origin digunakan untuk kompatibilitas Safari iPadOS.');
+    appendLog('V2 siap. Tersedia mode cepat (copy) dan presisi (re-encode); Worker same-origin digunakan untuk kompatibilitas Safari iPadOS.');
 
   </script>
 </body>
