@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Local Video Splitter V2 — Precise</title>
+  <title>Local Video Splitter v2.3</title>
   <!-- Tailwind CSS -->
   <script src="https://cdn.tailwindcss.com"></script>
   <!-- Google Fonts: Inter & JetBrains Mono -->
@@ -53,6 +53,7 @@
             </svg>
           </span>
           <h1 class="text-xl sm:text-2xl font-bold tracking-tight text-white">Local Video Splitter</h1>
+        <span class="inline-block mt-1 text-xs font-mono px-2 py-0.5 rounded-full border border-blue-500/50 text-blue-300">Versi 2.3 • FFmpeg.wasm 0.12.6</span>
         </div>
         <p class="text-slate-400 text-sm mt-1">Potong video secara lokal di iPad/browser menggunakan FFmpeg.wasm dengan encoding ulang untuk batas frame yang lebih presisi.</p>
       </div>
@@ -929,6 +930,14 @@
 
       let ff = null;
       try {
+        statusText.textContent = 'Membaca file video…';
+        appendLog(`File: ${selectedFile.name} • tipe ${selectedFile.type || 'tidak diketahui'} • ${(selectedFile.size / 1048576).toFixed(2)} MB.`);
+        let inputBuffer;
+        try {
+          inputBuffer = await selectedFile.arrayBuffer();
+        } catch (readError) {
+          throw new Error(`File tidak bisa dibaca (${readError.name}). Jika dari iCloud/Drive, unduh dulu ke "On My iPad", lalu pilih ulang.`);
+        }
         ff = await ensureFFmpegLoaded();
         if (isCancelled) throw new Error('Proses dibatalkan.');
 
@@ -938,11 +947,17 @@
         statusText.textContent = 'Menyalin video ke memori kerja lokal…';
 
         // FFmpeg.wasm requires the input bytes in its virtual filesystem.
-        let inputBuffer = await selectedFile.arrayBuffer();
         if (isCancelled) throw new Error('Proses dibatalkan.');
         await ff.writeFile(activeInputName, new Uint8Array(inputBuffer));
         inputBuffer = null; // allow the browser to reclaim the duplicate input buffer
         appendLog(`Input ditulis ke FFmpeg FS (${(selectedFile.size / 1048576).toFixed(2)} MB).`);
+        // Catat codec sumber untuk diagnosis (exit code diabaikan: tidak ada output).
+        const logStream = ({ message }) => {
+          if (/Stream #|Duration:/.test(message)) appendLog(`[Info] ${message.trim()}`);
+        };
+        ff.on('log', logStream);
+        await ff.exec(['-hide_banner', '-i', activeInputName]);
+        ff.off('log', logStream);
 
         ff.__totalClips = segments.length;
 
@@ -1107,7 +1122,7 @@
       encodeModeSelect.value = 'accurate';
       encodeModeSelect.disabled = true;
     }
-    appendLog('V2 siap. Tersedia mode cepat (copy) dan presisi (re-encode); Worker same-origin digunakan untuk kompatibilitas Safari iPadOS.');
+    appendLog('Versi 2.3 siap. Tersedia mode cepat (copy) dan presisi (re-encode); Worker same-origin digunakan untuk kompatibilitas Safari iPadOS.');
 
   </script>
 </body>
